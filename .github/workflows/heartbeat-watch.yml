@@ -1,0 +1,40 @@
+name: Monitor heartbeat watchdog
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [check, test-stale, test-clear]
+        default: check
+      delivery_fault:
+        description: Synthetic runs only; exercise real channel rejection
+        type: choice
+        options: [none, email, all]
+        default: none
+permissions:
+  contents: write
+concurrency:
+  group: uptime-heartbeat-watch
+  cancel-in-progress: false
+jobs:
+  watchdog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Check monitor heartbeat freshness
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          MAIL_KEY_ID: ${{ secrets.MAIL_KEY_ID }}
+          MAIL_SECRET: ${{ secrets.MAIL_SECRET }}
+          MAIL_FROM: ${{ secrets.MAIL_FROM }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          WATCHDOG_MODE: ${{ inputs.mode || 'check' }}
+          WATCHDOG_TEST_DELIVERY_FAULT: ${{ inputs.delivery_fault || 'none' }}
+        run: python3 heartbeat_watch.py

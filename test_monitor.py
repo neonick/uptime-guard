@@ -166,23 +166,122 @@ class MonitorTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'corrupt'):
                 store.load(True)
 
-    def test_advisory_needs_four_timely_good_observations(self):
-        old = monitor.advance({}, 'cloud monitor silent', T0, threshold=1)
-        old.update(accepted=['telegram'], pending=[])
+    def test_advisory_closes_after_two_confirmed_good_observations_across_unknown_gaps(self):
+        old = monitor.advance({}, 'DEGRADED: Russian HTTP paths disagree', T0, threshold=1)
+        old.update(accepted=['telegram', 'email'], pending=[])
         first = monitor.advance(old, None, T1, advisory=True)
         self.assertEqual(first['pending'], [])
-        second = monitor.advance(first, None, T2, advisory=True)
-        self.assertEqual(second['pending'], [])
-        third = monitor.advance(second, None, '2026-10-12T00:15:00+00:00', advisory=True)
-        self.assertEqual(third['pending'], [])
-        good = monitor.advance(third, None, '2026-10-12T00:20:00+00:00', advisory=True)
+        self.assertEqual(first['healthy_count'], 1)
+        self.assertEqual(first['id'], old['id'])
+        # Even if Check-host returns 429 UNKNOWN for an hour in between, a second
+        # confirmed healthy observation closes the regional incident silently so a
+        # future real Russian outage is not suppressed.
+        good = monitor.advance(first, None, '2026-10-12T01:30:00+00:00', advisory=True)
         self.assertEqual(good, {'pending': []})
-        # Sparse successes never close the same incident or emit another alert.
-        sparse = old
-        for hour in range(1, 5):
-            sparse = monitor.advance(sparse, None, f'2026-10-12T0{hour}:00:00+00:00', advisory=True)
-            self.assertEqual(sparse['id'], old['id'])
-            self.assertFalse(sparse['pending'])
+
+    def test_store_retries_transient_5xx_and_fails_closed_on_4xx(self):
+        with patch.dict(os.environ, {'GITHUB_REPOSITORY': 'example/monitor', 'GITHUB_TOKEN': 'fake'}):
+            store = monitor.Store()
+        valid = {'sha': 'sha1', 'content': 'eyJzY2hlbWEiOiAxLCAidGFyZ2V0cyI6IHt9fQ=='}
+        attempts = [0]
+
+        def flaky_load(url, **kwargs):
+            attempts[0] += 1
+            if attempts[0] < 3:
+                raise monitor.urllib.error.HTTPError(url, 502, 'Bad Gateway', {}, None)
+            return valid
+
+        with patch.object(monitor, 'DEADLINE', 0.0), \
+                patch.object(monitor, 'request', side_effect=flaky_load), \
+                patch.object(monitor.time, 'sleep'):
+            loaded = store.load(False)
+        self.assertEqual(loaded, {'schema': 1, 'targets': {}})
+        self.assertEqual(store.sha, 'sha1')
+        self.assertEqual(attempts[0], 3)
+
+        save_attempts = [0]
+
+        def flaky_save(url, **kwargs):
+            save_attempts[0] += 1
+            if save_attempts[0] == 1:
+                raise monitor.urllib.error.HTTPError(url, 500, 'Server Error', {}, None)
+            return {'content': {'sha': 'sha2'}}
+
+        with patch.object(monitor, 'DEADLINE', 0.0), \
+                patch.object(monitor, 'request', side_effect=flaky_save), \
+                patch.object(monitor.time, 'sleep'):
+            store.save(loaded)
+        self.assertEqual(store.sha, 'sha2')
+        self.assertEqual(save_attempts[0], 2)
+
+        conflict_attempts = [0]
+
+        def conflict(url, **kwargs):
+            conflict_attempts[0] += 1
+            raise monitor.urllib.error.HTTPError(url, 409, 'Conflict', {}, None)
+
+        with patch.object(monitor, 'DEADLINE', 0.0), \
+                patch.object(monitor, 'request', side_effect=conflict), \
+                patch.object(monitor.time, 'sleep'):
+            with self.assertRaises(monitor.urllib.error.HTTPError):
+                store.save(loaded)
+        self.assertEqual(conflict_attempts[0], 1)
+
+    def test_healthy_run_persists_state_once_without_redundant_pre_delivery_commit(self):
+        saved = []
+
+        class FakeStore:
+            def __init__(self, test):
+                pass
+
+            def load(self, bootstrap):
+                return {'schema': 1, 'targets': {}}
+
+            def save(self, state):
+                saved.append(copy.deepcopy(state))
+
+        env = {'MONITOR_MODE': 'check', 'MONITOR_TEST_DELIVERY_FAULT': 'none',
+               'MONITOR_TARGETS': json.dumps([{'label': 'Example', 'url': 'https://example.com/health'}])}
+        with patch.dict(os.environ, env), patch.object(monitor, 'Store', FakeStore), patch.object(
+            monitor, 'russian_nodes', return_value=[]), patch.object(
+            monitor, 'health', return_value=None), patch.object(
+            monitor, 'russian_http', return_value=None):
+            self.assertEqual(monitor.run(), 0)
+        self.assertEqual(len(saved), 1)
+        self.assertTrue(saved[0]['delivery_ok'])
+        self.assertEqual(saved[0]['targets'], {})
+
+    def test_repeated_outage_after_silent_recovery_emits_new_alert(self):
+        database = {'schema': 1, 'targets': {}}
+        sent = []
+        outcomes = iter(['HTTP 502', 'HTTP 502', None, 'HTTP 503', 'HTTP 503'])
+
+        class FakeStore:
+            def __init__(self, test):
+                pass
+
+            def load(self, bootstrap):
+                return copy.deepcopy(database)
+
+            def save(self, state):
+                nonlocal database
+                database = copy.deepcopy(state)
+
+        env = {'MONITOR_MODE': 'check', 'MONITOR_TEST_DELIVERY_FAULT': 'none',
+               'MONITOR_TARGETS': json.dumps([{'label': 'Example', 'url': 'https://example.com/health'}])}
+        for _ in range(5):
+            outcome = next(outcomes)
+            with patch.dict(os.environ, env), patch.object(monitor, 'Store', FakeStore), patch.object(
+                monitor, 'russian_nodes', return_value=[]), patch.object(
+                monitor, 'health', return_value=outcome), patch.object(
+                monitor, 'russian_http', return_value=None), patch.object(
+                monitor, 'deliver', side_effect=lambda ch, txt: sent.append((ch, txt)) or True):
+                self.assertEqual(monitor.run(), 0)
+        # Exactly two outages x two channels = 4 alerts; zero recovery messages.
+        self.assertEqual(len(sent), 4)
+        self.assertIn('HTTP 502', sent[0][1])
+        self.assertIn('HTTP 503', sent[2][1])
+        self.assertTrue(all('✅' not in txt for _, txt in sent))
 
     def test_checker_migration_preserves_failed_channel(self):
         legacy = monitor.advance({}, 'UNKNOWN: Russian HTTP HTTP 429', T0, threshold=1)

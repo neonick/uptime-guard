@@ -64,18 +64,36 @@ def reason(exc: Exception) -> str:
     return f'HTTP {exc.code}' if isinstance(exc, urllib.error.HTTPError) else type(exc).__name__
 
 
+TRANSIENT_STORE_HTTP = {500, 502, 503, 504}
+
+
 class Store:
-    def __init__(self, test: bool = False):
+    def __init__(self, test: bool = False, *, filename: str | None = None):
         repo = os.environ['GITHUB_REPOSITORY']
-        self.url = f'https://api.github.com/repos/{repo}/contents/' + (
-            'test-state.json' if test else 'state.json')
+        target_file = filename or ('test-state.json' if test else 'state.json')
+        self.url = f'https://api.github.com/repos/{repo}/contents/{target_file}'
         self.headers = {'Authorization': 'Bearer ' + os.environ['GITHUB_TOKEN'],
                         'X-GitHub-Api-Version': '2022-11-28'}
         self.sha = None
 
+    def _call(self, action):
+        for attempt in range(3):
+            try:
+                return action()
+            except urllib.error.HTTPError as exc:
+                if exc.code not in TRANSIENT_STORE_HTTP or attempt == 2:
+                    raise
+            except (urllib.error.URLError, TimeoutError, OSError):
+                if attempt == 2:
+                    raise
+            remaining = DEADLINE - time.monotonic() if DEADLINE else 10
+            if remaining <= 1:
+                raise TimeoutError('monitor deadline')
+            time.sleep(min(attempt + 1, remaining - 0.5))
+
     def load(self, bootstrap: bool) -> dict:
         try:
-            doc = request(self.url, headers=self.headers)
+            doc = self._call(lambda: request(self.url, headers=self.headers))
         except urllib.error.HTTPError as exc:
             if exc.code != 404 or not bootstrap:
                 raise
@@ -90,12 +108,12 @@ class Store:
                 raise ValueError('corrupt target retained')
         return state
 
-    def save(self, state: dict) -> None:
-        payload = {'message': 'Record completed monitor state',
+    def save(self, state: dict, *, message: str = 'Record completed monitor state') -> None:
+        payload = {'message': message,
             'content': base64.b64encode(json.dumps(state, sort_keys=True).encode()).decode()}
         if self.sha:
             payload['sha'] = self.sha
-        response = request(self.url, body=payload, method='PUT', headers=self.headers)
+        response = self._call(lambda: request(self.url, body=payload, method='PUT', headers=self.headers))
         self.sha = response['content']['sha']
 
 
@@ -177,16 +195,12 @@ def advance(old: dict, failure: str | None, at: str, threshold: int = 2,
     pending = [dict(event, channels=list(event['channels'])) for event in old.get('pending', [])
                if event['kind'] != 'recovery']
     if failure is None:
-        # Require sustained regional success before allowing a new regional incident.
+        # Require two consecutive confirmed regional successes before closing an
+        # accepted regional incident, without breaking the streak on Check-host 429 UNKNOWN gaps.
         if advisory and old.get('accepted'):
-            previous_good = old.get('healthy_at')
-            timely = previous_good and 0 < (datetime.fromisoformat(at) -
-                datetime.fromisoformat(previous_good)).total_seconds() <= 690
-            count = old.get('healthy_count', 0) + 1 if timely else 1
-            since_good = (old.get('healthy_since') if timely else None) or at
-            span = (datetime.fromisoformat(at) - datetime.fromisoformat(since_good)).total_seconds()
-            if count < 4 or span < 690:
-                return {**old, 'healthy_count': count, 'healthy_at': at, 'healthy_since': since_good,
+            count = old.get('healthy_count', 0) + 1
+            if count < 2:
+                return {**old, 'healthy_count': count, 'healthy_at': at,
                         'pending': []}
         return {'pending': []}
     value = {key: old[key] for key in ('id', 'since', 'failures', 'accepted', 'last_send', 'last_failure') if key in old}
@@ -303,19 +317,21 @@ def run() -> int:
             state['targets'][key]['last_failure'] = failure
     state['completed_at'] = at
     state['status'] = 'ok'  # Completed observations, not a claim that targets are healthy.
-    state['delivery_ok'] = False
-    store.save(state)  # Durable pending before delivery; no false heartbeat on aborted checks.
-    for channel, events in notification_batches(state['targets']):
-        text = format_notification(events, labels, state['checks'], test=test)
-        if deliver(channel, text):
-            for key, event in events:
-                value = state['targets'][key]
-                event['channels'].remove(channel)
-                if event['kind'] != 'recovery' and event['id'] == value.get('id'):
-                    value['last_send'] = at
-                    if channel not in value['accepted']:
-                        value['accepted'].append(channel)
-            store.save(state)
+    batches = notification_batches(state['targets'])
+    if batches:
+        state['delivery_ok'] = False
+        store.save(state)  # Durable pending before delivery; no false heartbeat on aborted checks.
+        for channel, events in batches:
+            text = format_notification(events, labels, state['checks'], test=test)
+            if deliver(channel, text):
+                for key, event in events:
+                    value = state['targets'][key]
+                    event['channels'].remove(channel)
+                    if event['kind'] != 'recovery' and event['id'] == value.get('id'):
+                        value['last_send'] = at
+                        if channel not in value['accepted']:
+                            value['accepted'].append(channel)
+                store.save(state)
     for value in state['targets'].values():
         value['pending'] = [event for event in value.get('pending', []) if event['channels']]
     state['targets'] = {key: value for key, value in state['targets'].items()
