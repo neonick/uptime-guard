@@ -1,1 +1,1 @@
-{"checks": {"target-1": "ok", "target-1-ru": "UNKNOWN: Russian HTTP HTTP 429", "target-2": "ok", "target-2-ru": "UNKNOWN: Russian HTTP HTTP 429", "target-3": "ok", "target-3-ru": "UNKNOWN: Russian HTTP HTTP 429"}, "completed_at": "2026-12-19T11:21:33.337315+00:00", "delivery_ok": true, "schema": 1, "status": "ok", "targets": {}}
+{"checks": {"target-1": "ok", "target-1-ru": "ok", "target-2": "ok", "target-2-ru": "ok", "target-3": "ok", "target-3-ru": "ok"}, "completed_at": "2026-12-19T11:26:45.386419+00:00", "delivery_ok": true, "schema": 1, "status": "ok", "targets": {}}
