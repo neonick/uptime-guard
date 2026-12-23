@@ -1,1 +1,1 @@
-{"checks": {"target-1": "ok", "target-1-ru": "ok", "target-2": "ok", "target-2-ru": "ok", "target-3": "ok", "target-3-ru": "ok"}, "completed_at": "2026-12-23T14:47:00.436314+00:00", "delivery_ok": true, "schema": 1, "status": "ok", "targets": {}}
+{"checks": {"target-1": "ok", "target-1-ru": "ok", "target-2": "ok", "target-2-ru": "UNKNOWN: Russian HTTP TimeoutError", "target-3": "ok", "target-3-ru": "UNKNOWN: Russian HTTP TimeoutError"}, "completed_at": "2026-12-23T14:52:44.230546+00:00", "delivery_ok": true, "schema": 1, "status": "ok", "targets": {}}
