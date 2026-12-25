@@ -1,1 +1,1 @@
-{"checks": {"target-1": "ok", "target-1-ru": "ok", "target-2": "ok", "target-2-ru": "ok", "target-3": "ok", "target-3-ru": "ok"}, "completed_at": "2026-12-25T16:31:43.326078+00:00", "delivery_ok": true, "schema": 1, "status": "ok", "targets": {}}
+{"checks": {"target-1": "ok", "target-1-ru": "ok", "target-2": "ok", "target-2-ru": "ok", "target-3": "ok", "target-3-ru": "ok"}, "completed_at": "2026-12-25T16:36:54.001873+00:00", "delivery_ok": true, "schema": 1, "status": "ok", "targets": {}}
